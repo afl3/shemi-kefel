@@ -1,0 +1,13 @@
+{
+  "name": "תרגול לוח הכפל משפחת שמי",
+  "short_name": "לוח הכפל",
+  "lang": "he",
+  "dir": "rtl",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0b1033",
+  "theme_color": "#0b1033",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}
