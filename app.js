@@ -192,17 +192,28 @@ function mkProfile(name, avatar, opt = {}) {
   return Object.assign({
     id: uid(), name, avatar, coins: 0, streak: { count: 0, last: null }, stickers: [], stats: {}, log: [],
     tables: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], groups: false, readHe: false, size: 20, fastSec: 4,
-    best: 0, tablesDone: [], challenge: { on: false, settled: null, hist: [] }
+    best: 0, tablesDone: [], challenge: { on: false, settled: null, hist: [] }, wallet: {}, setAt: 0, avAt: 0
   }, opt);
 }
 function fixProfile(p) {
   const d = mkProfile(p.name || '', p.avatar || '🚀');
   Object.keys(d).forEach(k => { if (p[k] == null) p[k] = d[k]; });
   p.challenge.hist = p.challenge.hist || [];
+  if (!Object.keys(p.wallet).length && p.coins) p.wallet = { [DEV]: { e: p.coins, s: 0 } };   // מעבר מגרסה בלי ארנק
+  p.coins = walletTotal(p.wallet);
   return p;
+}
+// ארנק לפי מכשיר: כל מכשיר סופר רק את מה שהוא הרוויח והוציא, ולכן מיזוג בין מכשירים לא מאבד מטבעות
+const walletTotal = w => Object.values(w || {}).reduce((t, x) => t + (x.e || 0) - (x.s || 0), 0);
+function addCoins(p, n) {
+  if (!n) return;
+  const w = p.wallet[DEV] || (p.wallet[DEV] = { e: 0, s: 0 });
+  if (n > 0) w.e += n; else w.s += -n;
+  p.coins = walletTotal(p.wallet);
 }
 let data = null;
 try { data = JSON.parse(localStorage.getItem(STORE_KEY)); } catch (e) { data = null; }
+const DEV = (data && data.dev) || uid();
 if (!data || !Array.isArray(data.profiles)) {
   data = {
     profiles: [
@@ -213,10 +224,24 @@ if (!data || !Array.isArray(data.profiles)) {
     family: { pin: null }
   };
 }
+data.dev = DEV;
 data.profiles.forEach(fixProfile);
 data.family = data.family || { pin: null };
-function save() { try { localStorage.setItem(STORE_KEY, JSON.stringify(data)); } catch (e) { toast('לא הצלחתי לשמור במכשיר'); } }
-save();
+data.family.updatedAt = data.family.updatedAt || (data.family.pin ? 1 : 0);
+data.dirty = data.dirty || [];        // ילדים שהשתנו ועוד לא עלו לענן
+data.deleted = data.deleted || [];    // ילדים שנמחקו וצריך לעדכן בענן
+const snapOf = p => JSON.stringify(p);
+const snap = {};
+data.profiles.forEach(p => { snap[p.id] = snapOf(p); });
+function markDirty(id) { if (!data.dirty.includes(id)) data.dirty.push(id); }
+function persist() { try { localStorage.setItem(STORE_KEY, JSON.stringify(data)); } catch (e) { toast('לא הצלחתי לשמור במכשיר'); } }
+function resnap() { Object.keys(snap).forEach(k => delete snap[k]); data.profiles.forEach(p => { snap[p.id] = snapOf(p); }); }
+function save() {
+  data.profiles.forEach(p => { const sn = snapOf(p); if (snap[p.id] !== sn) { snap[p.id] = sn; markDirty(p.id); } });
+  persist();
+  if (typeof schedulePush === 'function') schedulePush();
+}
+persist();
 if (canSpeak) { pickVoice(); speechSynthesis.onvoiceschanged = () => { pickVoice(); if (view && view.name === 'parent' && parentUnlocked) render(); }; }
 
 const cur = () => data.profiles.find(p => p.id === view.pid);
@@ -238,7 +263,7 @@ function bumpStreak(p) {
   p.streak.count = p.streak.last === yesterdayStr() ? p.streak.count + 1 : 1;
   p.streak.last = t;
   const b = STREAK_BONUS(p.streak.count);
-  p.coins += b;
+  addCoins(p, b);
   return b;
 }
 // מעדכן סטטיסטיקה וחזרה מרווחת. מחזיר אם הייתה מהירה ואם העובדה נשלטה עכשיו
@@ -291,7 +316,7 @@ function settleDay(p, d, useExcuse) {
     ch.hist.push({ d, t: 'x' });
     if (p.streak.last === addDays(d, -1)) p.streak.last = d;   // הרצף לא נשבר
   } else if (penaltiesInRowBefore(p, d) >= CH_MAX_DAYS) ch.hist.push({ d, t: 'c' });
-  else { const amt = Math.min(CH_PENALTY, p.coins); p.coins -= amt; ch.hist.push({ d, t: 'p', amt }); }
+  else { const amt = Math.min(CH_PENALTY, p.coins); addCoins(p, -amt); ch.hist.push({ d, t: 'p', amt }); }
   if (!ch.settled || d > ch.settled) ch.settled = d;
   if (ch.hist.length > 120) ch.hist = ch.hist.slice(-120);
 }
@@ -304,10 +329,12 @@ function chWeekSummary(p) {
 /* ---------- ניווט ---------- */
 let view = { name: 'profiles' };
 let autoNext = null, raceTimer = null;
+const BUSY = ['session', 'race', 'hatch', 'profileEdit'];
 function go(name, params = {}) {
   clearTimeout(autoNext); if (view.name === 'hatch') stopRoll();
   if (name !== 'race') clearInterval(raceTimer);
   view = { ...params, name }; render(); window.scrollTo(0, 0);
+  if (!BUSY.includes(name) && typeof pendingPull !== 'undefined' && pendingPull) pull();
 }
 function render() { $app.innerHTML = (V[view.name] || V.profiles)(); if (AFTER[view.name]) AFTER[view.name](); }
 const topBar = (p, back = 'back') => `
@@ -332,7 +359,8 @@ V.profiles = () => `
         <span class="mini">🪙 ${p.coins} · 🔥 ${streakNow(p)} · ⭐ ${masteredCount(p)}/${scope(p).length}</span>
       </button>`).join('')}
   </div>
-  <div class="row center"><button class="btn ghost" data-act="parent">👨‍👩‍👧 מסך הורה</button></div>`;
+  <div class="row center"><button class="btn ghost" data-act="parent">👨‍👩‍👧 מסך הורה</button></div>
+  <div class="row center"><button class="syncbadge ${syncState}" data-act="account">${syncLabel()}</button></div>`;
 
 function challengeNotice(p) {
   if (!p.challenge || !p.challenge.on) return '';
@@ -476,7 +504,7 @@ function startSession(mode) {
 }
 function checkTables(p, s) {
   p.tables.forEach(n => {
-    if (!p.tablesDone.includes(n) && tableDone(p, n)) { p.tablesDone.push(n); p.coins += COIN_TABLE; s.coins += COIN_TABLE; s.tables.push(n); }
+    if (!p.tablesDone.includes(n) && tableDone(p, n)) { p.tablesDone.push(n); addCoins(p, COIN_TABLE); s.coins += COIN_TABLE; s.tables.push(n); }
   });
 }
 function answer(ok) {
@@ -489,7 +517,7 @@ function answer(ok) {
   if (ok) {
     s.gain = item.retry ? COIN_RETRY : r.fast ? COIN_FAST : COIN_SLOW;
     if (r.masteredNow) { s.learnedNow = true; s.gain += COIN_MASTER; s.mastered++; }
-    s.coins += s.gain; p.coins += s.gain;
+    s.coins += s.gain; addCoins(p, s.gain);
     if (!item.retry) s.firstOk++;
     checkTables(p, s);
     soundGood(); cheer();
@@ -519,7 +547,7 @@ function logSession(p, mode, total, first) {
 }
 function finish() {
   const s = view.s, p = cur();
-  s.finishBonus = COIN_FINISH; p.coins += COIN_FINISH; s.coins += COIN_FINISH;
+  s.finishBonus = COIN_FINISH; addCoins(p, COIN_FINISH); s.coins += COIN_FINISH;
   s.streakBonus = bumpStreak(p); s.coins += s.streakBonus;
   logSession(p, s.mode, s.total, s.firstOk);
   save();
@@ -675,7 +703,7 @@ function raceAnswer() {
   if (!q.typed) return;
   const ok = +q.typed === q.ans;
   record(p, q.k, ok, now() - s.t0);
-  if (ok) { s.score++; s.coins += COIN_RACE; p.coins += COIN_RACE; s.flash = 'ok'; s.lastWrong = ''; tone([880], 0.06); }
+  if (ok) { s.score++; s.coins += COIN_RACE; addCoins(p, COIN_RACE); s.flash = 'ok'; s.lastWrong = ''; tone([880], 0.06); }
   else { s.flash = 'no'; s.lastWrong = `${q.x} × ${q.y} = ${q.ans}`; if (!s.wrong.includes(q.k)) s.wrong.push(q.k); soundBad(); }
   s.attempts++;
   s.q = raceQ(s);
@@ -686,8 +714,8 @@ function finishRace() {
   if (s.score < 3) { s.tooShort = true; s.finishBonus = 0; s.streakBonus = 0; s.tables = []; save(); return go('summary', { pid: view.pid, s }); }
   s.record = s.score > p.best && p.best > 0;
   if (s.score > p.best) p.best = s.score;
-  if (s.record) { p.coins += COIN_RECORD; s.coins += COIN_RECORD; }
-  s.finishBonus = COIN_FINISH; p.coins += COIN_FINISH; s.coins += COIN_FINISH;
+  if (s.record) { addCoins(p, COIN_RECORD); s.coins += COIN_RECORD; }
+  s.finishBonus = COIN_FINISH; addCoins(p, COIN_FINISH); s.coins += COIN_FINISH;
   s.streakBonus = bumpStreak(p); s.coins += s.streakBonus;
   s.tables = []; checkTables(p, s);
   logSession(p, 'race', s.attempts, s.score);
@@ -859,7 +887,8 @@ V.parent = () => {
   if (!parentUnlocked || view.changing) return pinView();
   return `
   <div class="topbar"><button class="icon" data-act="back" aria-label="חזרה">→</button><span class="who">👨‍👩‍👧 מסך הורה</span></div>
-  <div class="notice">💾 כרגע הכול נשמר רק במכשיר הזה. סנכרון בין מכשירים יגיע בשלב הבא.</div>
+  <div class="row center" style="margin-top:0"><button class="syncbadge ${syncState}" data-act="account">${syncLabel()}</button></div>
+  ${user ? '<button class="btn primary wide" data-act="pairNew">📱 חיבור מכשיר חדש</button>' : '<button class="btn primary wide" data-act="account">☁️ חיבור המכשיר הזה למשפחה</button>'}
   <div class="lists">${data.profiles.map(kidCard).join('')}</div>
   <button class="btn primary wide" data-act="addProfile">➕ הוספת ילד</button>
   ${voiceSettings()}
@@ -895,6 +924,8 @@ V.profileEdit = () => {
 const BACK = { settle: 'profiles', avatarPick: 'home', home: 'profiles', stickers: 'home', board: 'home', summary: 'home', raceIntro: 'home', profileEdit: 'parent' };
 const A = {
   back() {
+    if (view.name === 'pairing') return go(view.from === 'account' ? 'account' : 'parent', { from: 'parent' });
+    if (view.name === 'account') return go(view.from === 'parent' ? 'parent' : 'profiles');
     if (view.name === 'parent') { view.changing = false; return go('profiles'); }
     go(BACK[view.name] || 'profiles', { pid: view.pid });
   },
@@ -953,7 +984,7 @@ const A = {
   useAvatar(el) {
     const p = cur(), a = el.dataset.a;
     if (!a || (!p.stickers.includes(a) && !AVATARS.includes(a))) return;
-    p.avatar = a; save(); toast('זו הדמות החדשה שלך!');
+    p.avatar = a; p.avAt = Date.now(); save(); toast('זו הדמות החדשה שלך!');
     if (view.name === 'hatch') return go('stickers', { pid: view.pid, got: a });
     if (view.name === 'avatarPick') go('home', { pid: view.pid }); else render();
   },
@@ -961,7 +992,7 @@ const A = {
     const p = cur(), left = STICKERS.filter(x => !p.stickers.includes(x)), price = stickerPrice(p);
     if (p.coins < price || !left.length) return;
     const got = pick(left);
-    p.coins -= price; p.stickers.push(got); save();     // נשמרת כבר עכשיו, גם אם מדלגים
+    addCoins(p, -price); p.stickers.push(got); save();     // נשמרת כבר עכשיו, גם אם מדלגים
     ac(); sfxWhoosh();
     go('hatch', { pid: view.pid, got, taps: 0 });
   },
@@ -979,7 +1010,7 @@ const A = {
     if (!/^\d{4}$/.test(a)) return toast('הקוד הוא 4 ספרות');
     if (!data.family.pin || view.changing) {
       if (a !== b) return toast('שני הקודים לא זהים');
-      data.family.pin = a; save(); parentUnlocked = true; view.changing = false; toast('הקוד נשמר 🔑'); return render();
+      data.family.pin = a; data.family.updatedAt = Date.now(); data.familyDirty = true; save(); parentUnlocked = true; view.changing = false; toast('הקוד נשמר 🔑'); return render();
     }
     if (a !== data.family.pin) { toast('קוד לא נכון'); const el = document.getElementById('pin'); if (el) { el.value = ''; el.focus(); } return; }
     parentUnlocked = true; render();
@@ -1005,14 +1036,19 @@ const A = {
     if (!d.tables.length) return toast('צריך לפתוח לפחות לוח אחד');
     let p = d.id && data.profiles.find(x => x.id === d.id);
     if (!p) { p = mkProfile(name, d.avatar); data.profiles.push(p); }
-    Object.assign(p, { name, avatar: d.avatar, tables: d.tables.slice().sort((a, b) => a - b), groups: d.groups, readHe: d.readHe, size: d.size, fastSec: d.fastSec });
+    if (p.avatar !== d.avatar) p.avAt = Date.now();
+    Object.assign(p, { name, avatar: d.avatar, tables: d.tables.slice().sort((a, b) => a - b), groups: d.groups, readHe: d.readHe, size: d.size, fastSec: d.fastSec, setAt: Date.now() });
     if (d.chOn && !p.challenge.on) { p.challenge.on = true; p.challenge.settled = yesterdayStr(); }   // מתחיל מהיום, בלי קנסות על העבר
     if (!d.chOn) p.challenge.on = false;
     save(); toast('נשמר 💾'); go('parent');
   },
   delProfile() {
     if (!view.confirmDel) { view.confirmDel = true; return render(); }
-    data.profiles = data.profiles.filter(x => x.id !== view.draft.id); save(); go('parent');
+    const id = view.draft.id;
+    data.profiles = data.profiles.filter(x => x.id !== id);
+    data.dirty = data.dirty.filter(x => x !== id); delete snap[id];
+    if (!data.deleted.includes(id)) data.deleted.push(id);
+    save(); go('parent');
   }
 };
 
@@ -1024,6 +1060,7 @@ document.addEventListener('click', e => {
 });
 document.addEventListener('input', e => {
   const el = e.target;
+  if (el.id === 'paircode') { el.value = el.value.replace(/\D/g, '').slice(0, 6); if (el.value.length === 6) redeemCode(el.value); return; }
   if (el.dataset && el.dataset.field === 'name' && view.draft) view.draft.name = el.value;
 });
 document.addEventListener('change', e => {
@@ -1038,6 +1075,7 @@ document.addEventListener('change', e => {
 });
 document.addEventListener('keydown', e => {
   if ((e.target.id === 'pin' || e.target.id === 'pin2') && e.key === 'Enter') { e.preventDefault(); return A.pinSubmit(); }
+  if (e.target.id === 'paircode' && e.key === 'Enter') { e.preventDefault(); return A.redeemCode(); }
   if (view.name !== 'session' && view.name !== 'race') return;
   if (e.target.tagName === 'INPUT') return;
   const s = view.s;
@@ -1047,5 +1085,313 @@ document.addEventListener('keydown', e => {
   } else if (e.key === 'Backspace') { e.preventDefault(); A.del(); }
   else if (e.key === 'Enter') { e.preventDefault(); if (view.name === 'session' && s.answered) nextQ(); else A.enter(); }
 });
+
+/* ---------- ☁️ סנכרון (Supabase) – אותו חיבור משפחתי של אפליקציית המילים ---------- */
+const SB_URL = 'https://txtdyynheirdztimqbkp.supabase.co';
+const SB_KEY = 'sb_publishable_S8rmDWP2F_gclj8kYXvytQ_fszNAHOt'; // מפתח ציבורי – ההגנה היא ב-RLS
+const APP_URL = location.origin + location.pathname;
+let sb = null, user = null, syncState = 'off', pendingPull = false, pulling = false, pushing = false, pushTimer = null, pullTimer = null;
+try {
+  if (window.supabase && window.supabase.createClient) {
+    sb = window.supabase.createClient(SB_URL, SB_KEY, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true, flowType: 'implicit' } });
+  }
+} catch (e) { sb = null; }
+if (!sb) syncState = 'local';
+
+function syncLabel() {
+  return { off: '☁️ חיבור לסנכרון', local: '📱 נשמר רק במכשיר', syncing: '🔄 מסנכרן…', ok: '☁️ מסונכרן', error: '⚠️ אין חיבור – נשמר במכשיר' }[syncState] || '';
+}
+function setSync(st) {
+  syncState = st;
+  document.querySelectorAll('.syncbadge').forEach(b => { b.className = 'syncbadge ' + st; b.textContent = syncLabel(); });
+}
+const clone = o => JSON.parse(JSON.stringify(o));
+const isPristine = p => !p.coins && !p.stickers.length && !Object.keys(p.stats).length && !p.log.length;
+// מיזוג של אותו ילד משני מכשירים. כל שדה מתמזג בדרך שלא מאבדת התקדמות
+function mergeKid(a, b) {
+  const A = fixProfile(clone(a)), B = fixProfile(clone(b)), m = clone(B);
+  const set = (A.setAt || 0) > (B.setAt || 0) ? A : B;
+  ['name', 'tables', 'groups', 'readHe', 'size', 'fastSec'].forEach(f => { m[f] = set[f]; });
+  m.setAt = Math.max(A.setAt || 0, B.setAt || 0);
+  const avs = (A.avAt || 0) > (B.avAt || 0) ? A : B;
+  m.avatar = avs.avatar; m.avAt = Math.max(A.avAt || 0, B.avAt || 0);
+  m.wallet = {};
+  new Set([...Object.keys(A.wallet), ...Object.keys(B.wallet)]).forEach(d => {
+    const x = A.wallet[d] || {}, y = B.wallet[d] || {};
+    m.wallet[d] = { e: Math.max(x.e || 0, y.e || 0), s: Math.max(x.s || 0, y.s || 0) };
+  });
+  m.coins = walletTotal(m.wallet);
+  m.stickers = [...new Set([...B.stickers, ...A.stickers])];
+  m.stats = { ...B.stats };
+  Object.entries(A.stats).forEach(([k, v]) => {
+    const o = m.stats[k];
+    if (!o || (v.last || 0) > (o.last || 0) || ((v.last || 0) === (o.last || 0) && (v.c + v.w) > (o.c + o.w))) m.stats[k] = v;
+  });
+  const seen = new Set();
+  m.log = [...A.log, ...B.log].sort((x, y) => x.t - y.t).filter(x => !seen.has(x.t) && seen.add(x.t)).slice(-400);
+  const sa = A.streak.last || '', sb2 = B.streak.last || '';
+  m.streak = sa > sb2 ? A.streak : sb2 > sa ? B.streak : { last: B.streak.last, count: Math.max(A.streak.count, B.streak.count) };
+  m.best = Math.max(A.best, B.best);
+  m.tablesDone = [...new Set([...B.tablesDone, ...A.tablesDone])];
+  const days = new Set(B.challenge.hist.map(h => h.d));
+  m.challenge = {
+    on: set.challenge.on,
+    settled: [A.challenge.settled, B.challenge.settled].filter(Boolean).sort().pop() || null,
+    hist: [...B.challenge.hist, ...A.challenge.hist.filter(h => !days.has(h.d))].sort((x, y) => x.d < y.d ? -1 : 1).slice(-120)
+  };
+  m.id = B.id;
+  return m;
+}
+const localIdx = id => data.profiles.findIndex(p => p.id === id);
+
+// לא מציירים מחדש מסך שמקלידים בו או שבאמצע תרגול
+const canRender = () => !BUSY.includes(view.name) && !(view.name === 'parent' && (!parentUnlocked || view.changing)) && !(view.name === 'account' && !user);
+function schedulePull(ms = 700) { clearTimeout(pullTimer); pullTimer = setTimeout(() => pull(), ms); }
+async function pull(manual = false) {
+  if (!sb || !user) return;
+  if (BUSY.includes(view.name)) { pendingPull = true; return; }
+  if (pulling) { pendingPull = true; return; }
+  pendingPull = false; pulling = true; setSync('syncing');
+  try {
+    const [{ data: rows, error: e1 }, { data: fam, error: e2 }] = await Promise.all([
+      sb.from('kefel_kids').select('id,data,sort,deleted,rev'),
+      sb.from('kefel_family').select('settings,updated_at').maybeSingle()
+    ]);
+    if (e1 || e2) throw (e1 || e2);
+    if (BUSY.includes(view.name)) { pendingPull = true; setSync('ok'); return; }
+    mergeRemote(rows || [], fam);
+    setSync('ok');
+    if (canRender()) render();
+    if (manual) toast('מסונכרן ☁️');
+    push();
+  } catch (e) { setSync('error'); if (manual) toast('הסנכרון נכשל – ננסה שוב אחר כך'); }
+  finally { pulling = false; if (pendingPull && !BUSY.includes(view.name)) schedulePull(1500); }
+}
+function mergeRemote(rows, fam) {
+  const live = rows.filter(r => !r.deleted);
+  if (!data.synced) {
+    // מכשיר שמתחבר בפעם הראשונה: מאחדים לפי שם, כדי שלא יהיו כפילויות של אותו ילד
+    data.profiles = data.profiles.filter(p => {
+      if (rows.some(r => r.id === p.id)) return true;
+      const twin = live.find(r => r.data && r.data.name === p.name);
+      if (twin) { twin.data = mergeKid(p, { ...twin.data, id: twin.id }); twin._merged = true; return false; }
+      if (isPristine(p) && live.length) return false;
+      return true;
+    });
+    data.synced = true;
+  }
+  rows.forEach(r => {
+    const i = localIdx(r.id);
+    if (r.deleted) { if (i >= 0) data.profiles.splice(i, 1); data.dirty = data.dirty.filter(x => x !== r.id); return; }
+    if (data.deleted.includes(r.id)) return;
+    const remote = fixProfile({ ...r.data, id: r.id });
+    if (i < 0) { data.profiles.push(remote); if (r._merged) markDirty(r.id); return; }
+    const merged = mergeKid(data.profiles[i], remote);
+    data.profiles[i] = merged;
+    if (snapOf(merged) !== snapOf(fixProfile(clone(remote)))) markDirty(r.id);
+  });
+  data.profiles.forEach(p => { if (!rows.some(r => r.id === p.id)) markDirty(p.id); });
+  // שני מכשירים שהתחברו לראשונה באותו רגע יכולים ליצור את אותו ילד פעמיים – מאחדים לפי שם (בכל המכשירים באותה דרך)
+  const byName = {};
+  data.profiles.forEach(p => { (byName[p.name] = byName[p.name] || []).push(p); });
+  Object.values(byName).filter(l => l.length > 1).forEach(list => {
+    list.sort((x, y) => x.id < y.id ? -1 : 1);
+    let keep = list[0];
+    list.slice(1).forEach(o => {
+      keep = mergeKid(o, keep);
+      data.profiles = data.profiles.filter(x => x.id !== o.id);
+      data.dirty = data.dirty.filter(x => x !== o.id);
+      if (rows.some(r => r.id === o.id) && !data.deleted.includes(o.id)) data.deleted.push(o.id);
+    });
+    data.profiles[localIdx(keep.id)] = keep; markDirty(keep.id);
+  });
+  const order = new Map(rows.map(r => [r.id, r.sort]));
+  const pos = new Map(data.profiles.map((p, i) => [p.id, i]));
+  const ord = p => order.has(p.id) ? order.get(p.id) : 1000 + pos.get(p.id);
+  data.profiles.sort((x, y) => ord(x) - ord(y));
+  if (fam) {
+    const ft = Date.parse(fam.updated_at) || 0;
+    if (ft > (data.family.updatedAt || 0)) { data.family = { pin: (fam.settings || {}).pin || null, updatedAt: ft }; data.familyDirty = false; }
+    else if ((data.family.updatedAt || 0) > ft) data.familyDirty = true;
+  } else if (data.family.pin) data.familyDirty = true;
+  resnap(); persist();
+}
+
+function schedulePush() { if (!sb || !user) return; clearTimeout(pushTimer); pushTimer = setTimeout(push, 1200); }
+async function pushOne(id) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const p = data.profiles.find(x => x.id === id);
+    if (!p) return true;
+    const before = snapOf(p);
+    const { data: row, error } = await sb.from('kefel_kids').select('data,rev,deleted').eq('id', id).maybeSingle();
+    if (error) throw error;
+    if (row && row.deleted) {
+      const i = localIdx(id); if (i >= 0) data.profiles.splice(i, 1);
+      data.dirty = data.dirty.filter(x => x !== id); return true;
+    }
+    const merged = row ? mergeKid(p, { ...row.data, id }) : clone(p);
+    const sort = Math.max(0, localIdx(id));
+    if (!row) {
+      const { error: e } = await sb.from('kefel_kids').insert({ id, data: merged, sort, rev: 1 });
+      if (e) { if (e.code === '23505') continue; throw e; }   // מכשיר אחר יצר את השורה באותו רגע
+    } else {
+      const { data: upd, error: e } = await sb.from('kefel_kids')
+        .update({ data: merged, sort, rev: row.rev + 1, updated_at: new Date().toISOString() })
+        .eq('id', id).eq('rev', row.rev).select('id');
+      if (e) throw e;
+      if (!upd || !upd.length) continue;                         // מכשיר אחר כתב בינתיים – ממזגים שוב
+    }
+    const i = localIdx(id);
+    if (i < 0) return true;
+    if (snapOf(data.profiles[i]) !== before) data.profiles[i] = mergeKid(data.profiles[i], merged);   // השתנה בזמן ההעלאה
+    else { data.profiles[i] = merged; snap[id] = snapOf(merged); data.dirty = data.dirty.filter(x => x !== id); }
+    return true;
+  }
+  return false;
+}
+async function push() {
+  if (!sb || !user || pushing) return;
+  if (!data.dirty.length && !data.deleted.length && !data.familyDirty) return;
+  pushing = true; setSync('syncing');
+  try {
+    for (const id of [...data.dirty]) await pushOne(id);
+    if (data.deleted.length) {
+      const del = [...data.deleted];
+      const { error } = await sb.from('kefel_kids').upsert(del.map(id => ({ id, data: {}, sort: 0, deleted: true, updated_at: new Date().toISOString() })));
+      if (error) throw error;
+      data.deleted = data.deleted.filter(id => !del.includes(id));
+    }
+    if (data.familyDirty) {
+      const { error } = await sb.from('kefel_family').upsert({ user_id: user.id, settings: { pin: data.family.pin }, updated_at: new Date(data.family.updatedAt || Date.now()).toISOString() });
+      if (error) throw error;
+      data.familyDirty = false;
+    }
+    persist(); setSync('ok');
+    if (canRender() && ['profiles', 'home', 'parent', 'stickers', 'board'].includes(view.name)) render();
+  } catch (e) {
+    setSync('error'); persist();
+  } finally {
+    pushing = false;
+    if (syncState === 'ok' && (data.dirty.length || data.deleted.length)) schedulePush();
+  }
+}
+
+/* ---------- חיבור מכשיר ---------- */
+V.account = () => `
+  <div class="topbar"><button class="icon" data-act="back" aria-label="חזרה">→</button><span class="who">☁️ חיבור המכשיר למשפחה</span></div>
+  ${!sb ? '<div class="notice">אין כרגע חיבור לשרת. אפשר להמשיך לתרגל – הכול נשמר במכשיר.</div>' : user ? `
+    <div class="card kid">
+      <b>✅ המכשיר הזה מחובר למשפחה</b>
+      <span class="mini">חשבון: <span dir="ltr">${esc(user.email || '')}</span></span>
+      <span class="syncbadge ${syncState}">${syncLabel()}</span>
+    </div>
+    <button class="btn primary wide" data-act="pairNew">📱 חיבור מכשיר חדש</button>
+    <button class="btn wide" data-act="syncNow">🔄 סנכרון עכשיו</button>
+    <button class="btn ghost danger wide" data-act="logout">${view.confirmOut ? 'בטוח? זה מנתק גם את אפליקציית המילים במכשיר הזה. ללחוץ שוב' : 'ניתוק המכשיר הזה'}</button>` : `
+    <p>כשהמכשיר מחובר, ההתקדמות, המטבעות והמדבקות של כל הילדים זהים בכל המכשירים בבית – גם כשמתרגלים במקביל.</p>
+    <div class="notice">💡 מכשיר שכבר מחובר באפליקציית המילים מתחבר כאן לבד. אם לא, מקלידים קוד חיבור.</div>
+    <div class="qcard">
+      <p class="prompt" style="color:var(--ink)">🔑 מקלידים קוד חיבור</p>
+      <p class="hint">את הקוד מקבלים במכשיר שכבר מחובר (כאן או באפליקציית המילים):<br>מסך הורה ← 📱 חיבור מכשיר חדש</p>
+      <input class="inp pin" id="paircode" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" dir="ltr" placeholder="······">
+      <button class="btn primary wide" data-act="redeemCode">חיבור</button>
+    </div>`}`;
+AFTER.account = () => { const el = document.getElementById('paircode'); if (el && !('ontouchstart' in window)) el.focus(); };
+
+let pairTimer = null;
+function qrSvg(text) {
+  try { const q = qrcode(0, 'M'); q.addData(text); q.make(); return q.createSvgTag({ cellSize: 6, margin: 2, scalable: true }); }
+  catch (e) { return ''; }
+}
+const pairLink = code => APP_URL + '?pair=' + code;
+function pairLeftText() {
+  const left = Math.max(0, Math.round((view.until - Date.now()) / 1000));
+  return left ? `תקף עוד ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} · לחיבור של מכשיר אחד` : 'הקוד פג תוקף – יוצרים קוד חדש';
+}
+V.pairing = () => {
+  const code = view.code || '', link = pairLink(code);
+  const wa = 'https://wa.me/?text=' + encodeURIComponent(`לחיבור אפליקציית לוח הכפל למשפחה – לוחצים על הקישור:\n${link}\n\nאו פותחים את האפליקציה ומקלידים את הקוד: ${code}\n(תקף ל-10 דקות)`);
+  return `
+  <div class="topbar"><button class="icon" data-act="back" aria-label="חזרה">→</button><span class="who">📱 חיבור מכשיר חדש</span></div>
+  <div class="qcard">
+    <p class="prompt" style="color:var(--ink)">במכשיר החדש סורקים במצלמה</p>
+    <div class="qr">${qrSvg(link)}</div>
+    <p class="mini">או פותחים בו את האפליקציה ← "☁️ חיבור לסנכרון" ומקלידים:</p>
+    <div class="paircode" dir="ltr">${esc(code.slice(0, 3))} ${esc(code.slice(3))}</div>
+    <p class="mini" id="pairLeft">${pairLeftText()}</p>
+    <a class="btn primary wide wa" href="${wa}" target="_blank" rel="noopener">💬 שליחה בוואטסאפ</a>
+    <button class="btn wide" data-act="pairNew">🔄 קוד חדש</button>
+  </div>
+  <p class="hint">כל קוד מחבר מכשיר אחד, וגם את אפליקציית המילים באותו מכשיר.</p>`;
+};
+AFTER.pairing = () => {
+  clearInterval(pairTimer);
+  pairTimer = setInterval(() => {
+    if (view.name !== 'pairing') { clearInterval(pairTimer); return; }
+    const el = document.getElementById('pairLeft'); if (el) el.textContent = pairLeftText();
+    if (Date.now() > view.until) clearInterval(pairTimer);
+  }, 1000);
+};
+let redeeming = false;
+async function redeemCode(code) {
+  code = String(code || '').replace(/\D/g, '');
+  if (code.length !== 6) return toast('הקוד הוא 6 ספרות');
+  if (!sb) return toast('אין חיבור לשרת');
+  if (redeeming) return;
+  redeeming = true;
+  try {
+    toast('מחבר…');
+    const { data: res, error } = await sb.functions.invoke('pair', { body: { action: 'redeem', code } });
+    if (error || !res || !res.token_hash) {
+      let e = ''; try { e = (await error.context.json()).error; } catch (x) { /* ignore */ }
+      return toast(e === 'too_many' ? 'יותר מדי ניסיונות – נסו שוב בעוד כמה דקות' : 'הקוד לא נכון או שפג תוקפו');
+    }
+    const { error: ve } = await sb.auth.verifyOtp({ token_hash: res.token_hash, type: 'email' });
+    if (ve) return toast('החיבור נכשל – בקשו קוד חדש');
+    toast('המכשיר חובר למשפחה! ☁️');
+    if (view.name === 'account') go('profiles');
+  } finally { redeeming = false; }
+}
+Object.assign(A, {
+  account() { go('account', { from: view.name }); },
+  async pairNew() {
+    if (!sb || !user) return toast('צריך שהמכשיר הזה יהיה מחובר');
+    const from = view.name === 'pairing' ? view.from : view.name;
+    toast('יוצר קוד…');
+    const { data: res, error } = await sb.functions.invoke('pair', { body: { action: 'create' } });
+    if (error || !res || !res.code) return toast('לא הצלחתי ליצור קוד – נסו שוב');
+    go('pairing', { from, code: res.code, until: Date.now() + (res.expires_in || 600) * 1000 });
+  },
+  redeemCode() { redeemCode((document.getElementById('paircode') || {}).value); },
+  syncNow() { pull(true); },
+  async logout() {
+    if (!view.confirmOut) { view.confirmOut = true; return render(); }
+    await sb.auth.signOut(); parentUnlocked = false; toast('התנתקת – הנתונים נשארו במכשיר'); go('profiles');
+  }
+});
+
+let PAIR_FROM_URL = (new URLSearchParams(location.search).get('pair') || '').replace(/\D/g, '');
+if (PAIR_FROM_URL) { try { history.replaceState(null, '', location.pathname); } catch (e) { /* ignore */ } }
+if (sb) {
+  let channel = null;
+  sb.auth.onAuthStateChange((event, session) => {
+    const was = user;
+    user = session ? session.user : null;
+    if (PAIR_FROM_URL && event === 'INITIAL_SESSION') {
+      const c = PAIR_FROM_URL; PAIR_FROM_URL = '';
+      if (user) setTimeout(() => toast('המכשיר הזה כבר מחובר למשפחה ☁️'), 300);
+      else setTimeout(() => redeemCode(c), 0);
+    }
+    if (!user) { setSync('off'); if (channel) { sb.removeChannel(channel); channel = null; } if (canRender()) render(); return; }
+    if (!was) {
+      setTimeout(() => pull(), 0);
+      // עדכון מיידי כשמכשיר אחר שומר
+      try { channel = sb.channel('kefel-kids').on('postgres_changes', { event: '*', schema: 'public', table: 'kefel_kids' }, () => schedulePull(800)).subscribe(); } catch (e) { channel = null; }
+    }
+  });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') pull(); });
+  window.addEventListener('online', () => pull());
+  setInterval(() => { if (document.visibilityState === 'visible') pull(); }, 30000);
+}
 
 render();
