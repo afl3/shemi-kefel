@@ -261,3 +261,25 @@ details.pw summary{font-weight:700;cursor:pointer}
 .paircode{font-size:44px;font-weight:800;letter-spacing:6px;margin:4px 0}
 a.btn{display:block;text-align:center;text-decoration:none;color:inherit}
 a.btn.primary{color:#fff}
+
+/* 🧭 placement */
+.placecard{width:100%;margin:10px 0;background:linear-gradient(135deg,rgba(77,227,255,.22),rgba(143,107,255,.28));border-color:rgba(77,227,255,.5)}
+.placecard b{font-size:20px}
+
+/* 🚀 family rocket */
+.goal{margin-top:16px;align-items:stretch;text-align:right;gap:8px;background:linear-gradient(160deg,rgba(255,159,67,.14),rgba(143,107,255,.18));border-color:rgba(255,209,102,.35);position:relative;overflow:hidden}
+.goal.full{border-color:var(--lemon);box-shadow:0 0 24px rgba(255,209,102,.35)}
+.goalhead{display:flex;justify-content:space-between;align-items:center;font-size:18px}
+.fuelbar{position:relative;height:22px;border-radius:99px;background:rgba(0,0,0,.3);overflow:visible;margin:6px 0 4px}
+.fuelbar i{position:absolute;right:0;top:0;bottom:0;border-radius:99px;background:linear-gradient(270deg,var(--orange),var(--lemon));box-shadow:0 0 12px rgba(255,159,67,.6)}
+.fuelbar .rk{position:absolute;top:-7px;font-size:26px;transform:scaleX(-1) rotate(45deg);filter:drop-shadow(0 0 6px rgba(255,209,102,.8))}
+.goalmini{text-align:center}
+
+/* ⏱️ race picker */
+.races{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:12px 0}
+.race-opt{border-radius:18px;padding:12px 8px;display:flex;flex-direction:column;gap:4px;align-items:center;background:var(--card2);border:2px solid var(--line)}
+.race-opt b{font-size:18px}
+.race-opt small{font-size:13px;color:var(--soft)}
+.race-opt.tier0{grid-column:1 / -1;background:linear-gradient(135deg,rgba(255,79,154,.35),rgba(255,123,198,.25));border-color:rgba(255,107,203,.5)}
+.race-opt.tier2{border-color:rgba(255,209,102,.5)}
+.race-opt.tier3{border-color:rgba(255,107,107,.7);background:rgba(255,107,107,.14)}

@@ -14,7 +14,8 @@ const RACE_MS = 60000;
 const ORDER = [1, 2, 10, 5, 3, 4, 9, 6, 7, 8];   // סדר מדורג: קודם הלוחות הקלים
 const PRAISE = ['כל הכבוד!', 'מעולה!', 'יש!', 'אלופים!', 'וואו!', 'מדהים!', 'בול!', 'סחתיין!'];
 const CHEERS = ['🚀', '⭐', '🌟', '🪐', '👽', '✨', '💫', '🛸'];
-const MODE_NAMES = { basic: 'תרגיל רגיל', choice: 'בחירה מבין 4', missing: 'השלמה וחילוק', race: 'מירוץ 60 שניות', groups: 'קבוצות בחלל' };
+const MODE_NAMES = { basic: 'תרגיל רגיל', choice: 'בחירה מבין 4', missing: 'השלמה וחילוק', race: 'מירוץ 60 שניות', groups: 'קבוצות בחלל', place: 'מבחן מיקום' };
+const PLACE_FINISH = 30;
 
 const $app = document.getElementById('app');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -192,10 +193,12 @@ function mkProfile(name, avatar, opt = {}) {
   return Object.assign({
     id: uid(), name, avatar, coins: 0, streak: { count: 0, last: null }, stickers: [], stats: {}, log: [],
     tables: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], groups: false, readHe: false, size: 20, fastSec: 4,
-    best: 0, tablesDone: [], challenge: { on: false, settled: null, hist: [] }, wallet: {}, setAt: 0, avAt: 0
+    best: 0, bests: {}, tablesDone: [], challenge: { on: false, settled: null, hist: [] }, wallet: {}, setAt: 0, avAt: 0,
+    choiceOne: true, placed: false
   }, opt);
 }
 function fixProfile(p) {
+  if (p.choiceOne == null) p.choiceOne = !p.groups;   // בבחירה מבין 4: מטבע אחד לתשובה, חוץ מהקטנים
   const d = mkProfile(p.name || '', p.avatar || '🚀');
   Object.keys(d).forEach(k => { if (p[k] == null) p[k] = d[k]; });
   p.challenge.hist = p.challenge.hist || [];
@@ -219,7 +222,7 @@ if (!data || !Array.isArray(data.profiles)) {
     profiles: [
       mkProfile('הלל', '👽', { challenge: { on: true, settled: yesterdayStr(), hist: [] } }),
       mkProfile('מיתר', '🚀', { fastSec: 5 }),
-      mkProfile('יגל', '🤖', { tables: [2, 5, 10], groups: true, readHe: true, size: 12, fastSec: 8 })
+      mkProfile('יגל', '🤖', { tables: [2, 5, 10], groups: true, readHe: true, size: 12, fastSec: 8, choiceOne: false })
     ],
     family: { pin: null }
   };
@@ -227,7 +230,11 @@ if (!data || !Array.isArray(data.profiles)) {
 data.dev = DEV;
 data.profiles.forEach(fixProfile);
 data.family = data.family || { pin: null };
-data.family.updatedAt = data.family.updatedAt || (data.family.pin ? 1 : 0);
+if (data.family.pinAt == null) data.family.pinAt = data.family.updatedAt || (data.family.pin ? 1 : 0);
+delete data.family.updatedAt;
+// 🚀 החללית המשפחתית: יעד ברירת מחדל לשבועיים (goalAt=1 כדי שיעד שנקבע במכשיר אחר תמיד יגבר)
+if (!data.family.goal) { data.family.goal = { start: dayStr(), days: 14, target: 600, prize: 'פרס משפחתי 🎁' }; data.family.goalAt = 1; }
+data.other = data.other || {};        // ההתקדמות של אותם ילדים באפליקציית המילים (למצב אתגר משותף)
 data.dirty = data.dirty || [];        // ילדים שהשתנו ועוד לא עלו לענן
 data.deleted = data.deleted || [];    // ילדים שנמחקו וצריך לעדכן בענן
 // השוואה שלא תלויה בסדר המפתחות (מסד הנתונים מסדר מחדש את המפתחות)
@@ -292,12 +299,46 @@ const CH_PENALTY = 50, CH_MAX_DAYS = 3;
 const HE_DAYS = ['ראשון', 'שני', 'שלישי', 'רביעי', 'חמישי', 'שישי', 'שבת'];
 const weekKey = d => { const x = parseDay(d); x.setDate(x.getDate() - x.getDay()); return dayStr(x); };
 const dayLabel = d => { const x = parseDay(d); return `יום ${HE_DAYS[x.getDay()]} (${x.getDate()}.${x.getMonth() + 1})`; };
-const excuseFree = (p, d) => !p.challenge.hist.some(h => h.t === 'x' && weekKey(h.d) === weekKey(d));
+/* מצב אתגר משותף עם אפליקציית המילים: תרגול באחת מהן מספיק לשתיהן, וקנס או יום אילוצים נספרים פעם אחת */
+const OTHER_KEY = 'hillel-words-v1';
+let otherCache = { at: 0, map: null };
+function otherOf(p) {
+  if (!otherCache.map || Date.now() - otherCache.at > 3000) {
+    const map = {};
+    const add = q => {
+      if (!q || !q.name) return;
+      const o = map[q.name] || (map[q.name] = { days: new Set(), hist: new Map() });
+      (q.log || []).forEach(x => x && x.t && o.days.add(dayStr(new Date(x.t))));
+      ((q.challenge || {}).hist || []).forEach(h => { if (h && h.d && !o.hist.has(h.d)) o.hist.set(h.d, h.t); });
+    };
+    try { const o = JSON.parse(localStorage.getItem(OTHER_KEY)); ((o && o.profiles) || []).forEach(add); } catch (e) { /* ignore */ }
+    Object.entries(data.other || {}).forEach(([name, q]) => add({ ...q, name }));
+    otherCache = { at: Date.now(), map };
+  }
+  return otherCache.map[p.name] || { days: new Set(), hist: new Map() };
+}
+const excuseFree = (p, d) => !p.challenge.hist.some(h => h.t === 'x' && weekKey(h.d) === weekKey(d))
+  && ![...otherOf(p).hist].some(([dd, t]) => t === 'x' && weekKey(dd) === weekKey(d));
+// ימים שכבר טופלו באפליקציה השנייה נסגרים כאן לבד, בלי קנס נוסף
+function autoSettle(p) {
+  const ch = p.challenge; if (!ch || !ch.on) return false;
+  const oh = otherOf(p).hist; let changed = false;
+  pendingMissed(p).forEach(d => {
+    const t = oh.get(d); if (!t) return;
+    if (t === 'x') { ch.hist.push({ d, t: 'x', via: 'words' }); if (p.streak.last === addDays(d, -1)) p.streak.last = d; }
+    else ch.hist.push({ d, t: 'o' });
+    changed = true;
+  });
+  return changed;
+}
+const BOOT = Date.now();
+const challengeReady = () => !sb || !user || otherFresh || Date.now() - BOOT > 8000;
 function pendingMissed(p) {
   const ch = p.challenge;
   if (!ch || !ch.on || !ch.settled) return [];
   const y = yesterdayStr();
   const practiced = new Set((p.log || []).map(x => dayStr(new Date(x.t))));
+  otherOf(p).days.forEach(d => practiced.add(d));
   const handled = new Set(ch.hist.map(h => h.d));
   const out = [];
   for (let d = addDays(ch.settled, 1); d <= y && out.length < 400; d = addDays(d, 1)) if (!practiced.has(d) && !handled.has(d)) out.push(d);
@@ -349,6 +390,66 @@ const topBar = (p, back = 'back') => `
 
 const V = {}, AFTER = {};
 
+/* ---------- 🚀 החללית המשפחתית: כל תשובה נכונה של כל ילד = ליטר דלק ---------- */
+const goalEnd = g => addDays(g.start, g.days);
+function fuel(g) {
+  const s0 = parseDay(g.start).getTime(), e0 = parseDay(goalEnd(g)).getTime(), per = {};
+  let total = 0;
+  data.profiles.forEach(p => { const v = p.log.filter(x => x.t >= s0 && x.t < e0).reduce((a, x) => a + (x.first || 0), 0); per[p.id] = v; total += v; });
+  return { total, per };
+}
+function goalState() {
+  const g = data.family.goal; if (!g) return null;
+  const f = fuel(g), t = dayStr(), end = goalEnd(g);
+  const daysLeft = Math.max(0, Math.round((parseDay(end) - parseDay(t)) / 864e5));
+  return { g, f, pct: Math.min(100, Math.round(f.total / g.target * 100)), done: f.total >= g.target, over: t >= end, daysLeft, started: t >= g.start };
+}
+function goalCard() {
+  const st = goalState(); if (!st) return '';
+  const { g, f, pct, done, over, daysLeft } = st;
+  return `<div class="card goal ${done ? 'full' : ''}">
+    <div class="goalhead"><b>🚀 החללית המשפחתית</b><span class="mini">${done ? '' : over ? 'הזמן נגמר' : daysLeft === 1 ? 'יום אחרון!' : `עוד ${daysLeft} ימים`}</span></div>
+    <div class="fuelbar"><i style="width:${pct}%"></i><span class="rk" style="right:calc(${pct}% - 14px)">🚀</span></div>
+    <b>⛽ ${f.total} / ${g.target} ליטר דלק</b>
+    <span class="mini">${done ? `🎉 החללית מלאה! הפרס: <b>${esc(g.prize)}</b>` : over ? `הגעתם ל-${f.total}. ההורים יכולים להתחיל סבב חדש` : `כל תשובה נכונה של כל אחד מכם = ליטר דלק. כשהחללית מתמלאת: <b>${esc(g.prize)}</b>`}</span>
+  </div>`;
+}
+function goalMini() {
+  const st = goalState(); if (!st || st.over && !st.done) return '';
+  const p = cur(), mine = st.f.per[p.id] || 0;
+  return `<div class="notice goalmini">🚀 החללית המשפחתית: ⛽ ${st.f.total}/${st.g.target}${st.done ? ' · 🎉 מלאה!' : ''} · אני תרמתי ${mine} ליטר</div>`;
+}
+function fuelLine(s) {
+  const st = goalState(); if (!st || st.over || !s.firstOk && !s.score) return '';
+  const n = s.mode === 'race' ? s.score : s.firstOk;
+  return n ? `<p>⛽ +${n} ליטר דלק לחללית המשפחתית (${st.f.total}/${st.g.target})</p>` : '';
+}
+function goalEditor() {
+  const st = goalState(), g = data.family.goal || { start: dayStr(), days: 14, target: 600, prize: '' };
+  return `<div class="card kid goaledit" style="margin-top:14px">
+    <b>🚀 החללית המשפחתית</b>
+    ${st ? `<span class="mini">סבב מ-${parseDay(g.start).getDate()}.${parseDay(g.start).getMonth() + 1} ל-${g.days} ימים · ⛽ ${st.f.total}/${g.target}${st.done ? ' · 🎉 הושלם!' : st.over ? ' · הזמן נגמר' : ` · עוד ${st.daysLeft} ימים`}</span>
+      <div class="chips">${data.profiles.map(p => `<span class="chip">${av(p.avatar)} ${esc(p.name)} ${st.f.per[p.id] || 0}</span>`).join('')}</div>` : ''}
+    <label class="lbl">מה הפרס?</label>
+    <input class="inp" id="gPrize" value="${esc(g.prize)}" placeholder="למשל: יציאה לפיצה עם כל המשפחה">
+    <div class="vrow" style="margin-top:8px">
+      <label class="mini" style="flex:1">כמה ליטר<br><input class="inp" id="gTarget" type="number" inputmode="numeric" min="50" step="50" value="${g.target}"></label>
+      <label class="mini" style="flex:1">כמה ימים<br><select class="inp" id="gDays">${[7, 14, 21, 30, 45, 60].map(n => `<option value="${n}" ${g.days === n ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
+    </div>
+    <p class="hint">הערכה: אם כל ילד עושה סשן אחד ביום, זה בערך 45 ליטר ביום למשפחה – כ-630 בשבועיים.</p>
+    <div class="row"><button class="btn primary" data-act="saveGoal">💾 שמירה</button><button class="btn ghost" data-act="newGoal">🔄 סבב חדש מהיום</button></div>
+  </div>`;
+}
+AFTER.profiles = () => {
+  const st = goalState();
+  if (st && st.done && data.goalSeen !== st.g.start + ':' + st.g.target) {
+    data.goalSeen = st.g.start + ':' + st.g.target; persist();
+    sfxFanfare(); toast(`🎉 החללית המשפחתית מלאה! הפרס: ${st.g.prize}`);
+    const box = document.querySelector('.goal');
+    if (box) for (let i = 0; i < 40; i++) { const c = document.createElement('span'); c.className = 'confetti'; c.style.cssText = `left:${rand(100)}%;background:${pick(['#ff6bcb', '#4de3ff', '#ffd166', '#5cf2b0'])};--x:${rand(160) - 80}px;--r:${rand(720)}deg;animation-delay:${rand(300)}ms;animation-duration:${1400 + rand(1000)}ms;position:fixed;top:0`; document.body.appendChild(c); setTimeout(() => c.remove(), 3000); }
+  }
+};
+
 V.profiles = () => `
   <header class="top">
     <h1>לוח הכפל <span class="rocket">🚀</span></h1>
@@ -362,16 +463,18 @@ V.profiles = () => `
         <span class="mini">🪙 ${p.coins} · 🔥 ${streakNow(p)} · ⭐ ${masteredCount(p)}/${scope(p).length}</span>
       </button>`).join('')}
   </div>
+  ${goalCard()}
   <div class="row center"><button class="btn ghost" data-act="parent">👨‍👩‍👧 מסך הורה</button></div>
   <div class="row center"><button class="syncbadge ${syncState}" data-act="account">${syncLabel()}</button></div>`;
 
 function challengeNotice(p) {
   if (!p.challenge || !p.challenge.on) return '';
   const t = dayStr();
-  const done = p.streak.last === t && !p.challenge.hist.some(h => h.d === t);
+  const here = p.streak.last === t && !p.challenge.hist.some(h => h.d === t), there = otherOf(p).days.has(t);
+  const done = here || there;
   const ex = excuseFree(p, t) ? '🛟 יום אילוצים זמין השבוע' : '🛟 יום האילוצים של השבוע נוצל';
   return done
-    ? `<div class="notice good">🔥 מצב אתגר: תרגלת היום ✅ · ${ex}</div>`
+    ? `<div class="notice good">🔥 מצב אתגר: תרגלת היום${!here ? ' באפליקציית המילים' : ''} ✅ · ${ex}<br><span class="mini">מצב האתגר משותף לשתי האפליקציות: תרגול באחת מהן מספיק</span></div>`
     : `<div class="notice">🔥 מצב אתגר: היום עוד לא תרגלת – אם לא, יירדו ${CH_PENALTY} 🪙<br><span class="mini">${ex}</span></div>`;
 }
 
@@ -385,20 +488,26 @@ V.home = () => {
     <div class="stat"><b>⭐ ${masteredCount(p)}/${sc.length}</b><span>תרגילים שכבשתי</span></div>
   </div>
   ${challengeNotice(p)}
+  ${!p.placed && placeLeft(p).length >= 10 ? `<button class="card placecard" data-act="startPlace"><span style="font-size:34px">🧭</span><b>מבחן מיקום</b><span class="mini">עונים מהר על הלוח, ומה שכבר יודעים נדלק מיד ⭐ ומדלגים עליו · ${placeLeft(p).length} תרגילים · +${PLACE_FINISH} 🪙 בסיום</span></button>` : ''}
+  ${goalMini()}
   <h2>מה מתרגלים?</h2>
   <div class="modes">
     ${p.groups ? '<button class="mode m5 wide" data-act="start" data-mode="groups"><span>🛸</span><b>קבוצות בחלל</b><small>סופרים חייזרים בחלליות</small></button>' : ''}
     <button class="mode m1" data-act="start" data-mode="basic"><span>✖️</span><b>תרגיל רגיל</b><small>מקלידים את התשובה</small></button>
     <button class="mode m2" data-act="start" data-mode="choice"><span>🎯</span><b>בחירה מבין 4</b><small>בוחרים את התשובה</small></button>
     <button class="mode m3" data-act="start" data-mode="missing"><span>❓</span><b>השלמה וחילוק</b><small>מה המספר החסר?</small></button>
-    <button class="mode m4" data-act="raceIntro"><span>⏱️</span><b>מירוץ 60 שניות</b><small>שיא אישי: ${p.best}</small></button>
+    <button class="mode m4" data-act="raceIntro"><span>⏱️</span><b>מירוץ 60 שניות</b><small>מעורב או לוח אחד 🔥</small></button>
   </div>
   <div class="grid two">
     <button class="card feature" data-act="board">🌌<b>הלוח שלי</b><span class="mini">⭐ ${masteredCount(p)}/${sc.length}</span></button>
     <button class="card feature" data-act="stickers">🎁<b>אלבום המדבקות</b><span class="mini">${p.stickers.length}/${N_STICKERS}</span></button>
   </div>`;
 };
-AFTER.home = () => { const p = cur(); if (p && pendingMissed(p).length) go('settle', { pid: view.pid }); };
+AFTER.home = () => {
+  const p = cur(); if (!p) return;
+  if (autoSettle(p)) save();
+  if (challengeReady() && pendingMissed(p).length) go('settle', { pid: view.pid });
+};
 
 V.settle = () => {
   const p = cur(), days = pendingMissed(p);
@@ -419,7 +528,7 @@ V.settle = () => {
     ${days.length > 1 ? `<p class="mini">עוד ${days.length - 1} ${days.length - 1 === 1 ? 'יום' : 'ימים'} לבדוק אחרי זה</p>` : ''}
   </div>`;
 };
-AFTER.settle = () => { if (!pendingMissed(cur()).length) go('home', { pid: view.pid }); };
+AFTER.settle = () => { const p = cur(); if (autoSettle(p)) save(); if (!pendingMissed(p).length) go('home', { pid: view.pid }); };
 
 V.avatarPick = () => {
   const p = cur(), opts = [...AVATARS, ...p.stickers];
@@ -510,8 +619,32 @@ function checkTables(p, s) {
     if (!p.tablesDone.includes(n) && tableDone(p, n)) { p.tablesDone.push(n); addCoins(p, COIN_TABLE); s.coins += COIN_TABLE; s.tables.push(n); }
   });
 }
+/* 🧭 מבחן מיקום: עוברים פעם אחת על התרגילים שעוד לא תורגלו. מה שעונים נכון ומהר נדלק מיד */
+const placeLeft = p => scope(p).filter(k => !p.stats[k]);
+function startPlace() {
+  const p = cur();
+  const queue = placeLeft(p).sort((x, y) => rankOf(p, x) - rankOf(p, y)).map(k => ({ k, retry: false }));
+  if (!queue.length) return toast('אין תרגילים חדשים למבחן');
+  const s = { mode: 'place', queue, idx: 0, total: queue.length, firstOk: 0, coins: 0, wrong: [], mastered: 0, tables: [], answered: false, ok: null, spoken: -1 };
+  s.q = buildQ('basic', queue[0]);
+  go('session', { pid: view.pid, s });
+}
+function placeAnswer(ok) {
+  const s = view.s, p = cur(), item = s.queue[s.idx];
+  if (s.answered) return;
+  s.answered = true; s.ok = ok;
+  const ms = now() - s.t0, fast = ok && ms <= p.fastSec * 1000, t = dayStr();
+  if (fast) { p.stats[item.k] = { c: 1, w: 0, s: KNOWN_AT, days: ['placement', t], box: 3, due: addDays(t, INTERVALS[3]), ms: [Math.round(ms)], last: Date.now() }; s.firstOk++; }
+  else { record(p, item.k, ok, ms); if (!ok && !s.wrong.includes(item.k)) s.wrong.push(item.k); }
+  s.fast = fast;
+  p.tables.forEach(n => { if (!p.tablesDone.includes(n) && tableDone(p, n)) p.tablesDone.push(n); });   // לוח שהושלם במבחן – בלי בונוס
+  if (ok) tone([880], 0.06); else soundBad();
+  save(); render();
+  autoNext = setTimeout(() => { if (view.name === 'session' && view.s === s && s.answered) nextQ(); }, fast ? 450 : ok ? 900 : 1600);
+}
 function answer(ok) {
   const s = view.s, p = cur(), item = s.queue[s.idx];
+  if (s.mode === 'place') return placeAnswer(ok);
   if (s.answered) return;
   s.answered = true; s.ok = ok;
   const ms = now() - s.t0;
@@ -519,6 +652,7 @@ function answer(ok) {
   s.gain = 0; s.learnedNow = false; s.fast = r.fast;
   if (ok) {
     s.gain = item.retry ? COIN_RETRY : r.fast ? COIN_FAST : COIN_SLOW;
+    if (s.mode === 'choice' && p.choiceOne) s.gain = 1;      // בבחירה אפשר לנחש, אז פחות מטבעות
     if (r.masteredNow) { s.learnedNow = true; s.gain += COIN_MASTER; s.mastered++; }
     s.coins += s.gain; addCoins(p, s.gain);
     if (!item.retry) s.firstOk++;
@@ -548,9 +682,11 @@ function logSession(p, mode, total, first) {
   p.log.push({ t: Date.now(), mode, total, first });
   if (p.log.length > 400) p.log = p.log.slice(-400);
 }
-function finish() {
+function finish(partial = false) {
   const s = view.s, p = cur();
-  s.finishBonus = COIN_FINISH; addCoins(p, COIN_FINISH); s.coins += COIN_FINISH;
+  if (s.mode === 'place') { s.partial = partial; s.total = partial ? s.idx : s.queue.length; if (!partial) p.placed = true; }
+  s.finishBonus = s.mode === 'place' ? (partial ? 0 : PLACE_FINISH) : COIN_FINISH;
+  addCoins(p, s.finishBonus); s.coins += s.finishBonus;
   s.streakBonus = bumpStreak(p); s.coins += s.streakBonus;
   logSession(p, s.mode, s.total, s.firstOk);
   save();
@@ -577,7 +713,7 @@ V.session = () => {
       ${groupsHtml(q)}
       <div class="expr" dir="ltr" style="font-size:34px;margin:4px 0"><span>${q.g}</span><span>×</span><span>${q.n}</span><span>=</span><span class="blank ${s.answered ? (s.ok ? 'ok' : 'no') : ''}">${s.answered ? (q.chosen != null ? q.options[q.chosen] : '?') : '?'}</span></div>`;
   } else {
-    body = `<p class="prompt">${q.parts.includes('÷') ? 'כמה זה?' : q.parts[4] === '?' ? 'כמה זה?' : 'מה המספר החסר?'}${sayBtn(p)}</p>${exprHtml(q, s)}`;
+    body = `<p class="prompt">${s.mode === 'place' ? '🧭 מבחן מיקום · עונים מהר ככל שאפשר' : q.parts[4] === '?' ? 'כמה זה?' : 'מה המספר החסר?'}${sayBtn(p)}</p>${exprHtml(q, s)}`;
   }
   if (q.kind === 'choice' || q.kind === 'groups') {
     body += `<div class="options" dir="ltr">${q.options.map((o, i) => {
@@ -587,7 +723,12 @@ V.session = () => {
   } else if (!s.answered) body += keypad();
 
   let fb = '';
-  if (s.answered) {
+  if (s.mode === 'place') {
+    if (s.answered) fb = s.fast ? '<div class="fb good">⭐ כבר יודעים! נדלק בלוח</div>'
+      : s.ok ? '<div class="fb good">נכון! את זה נתרגל עוד קצת כדי שיהיה מהיר ⚡</div>'
+      : `<div class="fb bad">התשובה היא <span class="big">${q.ans}</span></div>`;
+    else body += `<button class="btn ghost wide" data-act="quit">⏹ מספיק לעכשיו${s.idx >= 10 ? '' : ` (עוד ${10 - s.idx} כדי שייחשב תרגול)`}</button>`;
+  } else if (s.answered) {
     if (s.ok) fb = `<div class="fb good">${pick(PRAISE)} +${s.gain} 🪙${s.fast ? ' ⚡' : ''}${s.learnedNow ? `<span class="learned">⭐ כבשת את התרגיל! +${COIN_MASTER} 🪙</span>` : ''}${!s.fast && !s.queue[s.idx].retry ? '<span class="mini" style="display:block">נכון! בפעם הבאה ננסה קצת יותר מהר ⚡</span>' : ''}</div>`;
     else if (q.kind === 'groups') fb = `<div class="fb bad">כמעט! יש <b>${q.ans}</b> חייזרים<span class="addline">${Array(q.g).fill(q.n).join(' + ')} = ${q.ans}</span><span class="mini" style="display:block">התרגיל יחזור שוב בסוף 🔁</span></div>`;
     else fb = `<div class="fb bad">כמעט! התשובה היא <span class="big">${q.ans}</span><span class="tip">💡 ${tipFor(q.x, q.y)}</span><span class="mini" style="display:block;margin-top:6px">התרגיל יחזור שוב בסוף 🔁</span></div>`;
@@ -625,18 +766,21 @@ const factText = k => { const [a, b] = unkey(k); return `${a} × ${b}`; };
 V.summary = () => {
   const p = cur(), s = view.s, race = s.mode === 'race';
   const ratio = race ? 1 : s.total ? s.firstOk / s.total : 1;
-  const stars = race ? (s.record ? '🏆' : '⏱️') : ratio === 1 ? '🌟🌟🌟' : ratio >= 0.7 ? '🌟🌟' : '🌟';
+  const stars = s.mode === 'place' ? '🧭' : race ? (s.record ? '🏆' : '⏱️') : ratio === 1 ? '🌟🌟🌟' : ratio >= 0.7 ? '🌟🌟' : '🌟';
   return `
   <div class="summary">
     <div class="bigemoji">${stars}</div>
-    ${race && s.tooShort ? `<h2>${s.score} תרגילים נכונים</h2><p>כדי שהמירוץ ייחשב (וגם ייספר לרצף ולמצב האתגר) צריך לפחות 3 תשובות נכונות. ננסה שוב? 🚀</p>` : race ? `<h2>${s.record ? 'שיא חדש! ' : ''}${s.score} תרגילים נכונים בדקה!</h2>
-      <p>השיא שלי: <b>${p.best}</b></p>
+    ${s.mode === 'place' ? `<h2>${s.partial ? 'עצרנו באמצע – הכול נשמר' : 'סיימנו את מבחן המיקום!'}</h2>
+      <p>⭐ <b>${s.firstOk}</b> תרגילים כבר ידועים – הם נדלקו בלוח</p>
+      ${s.partial ? `<p class="mini">נשארו ${placeLeft(p).length} תרגילים למבחן. אפשר להמשיך מתי שרוצים.</p>` : '<p class="mini">מעכשיו התרגול יתמקד במה שעוד לא שולפים מהר</p>'}` : race && s.tooShort ? `<h2>${s.score} תרגילים נכונים</h2><p>כדי שהמירוץ ייחשב (וגם ייספר לרצף ולמצב האתגר) צריך לפחות 3 תשובות נכונות. ננסה שוב? 🚀</p>` : race ? `<h2>${s.record ? 'שיא חדש! ' : ''}${s.score} תרגילים נכונים בדקה!</h2>
+      <p>${s.type.icon} ${s.type.name} · השיא שלי: <b>${bestOf(p, s.type.id)}</b></p>
       ${s.record ? `<p>🏆 בונוס שיא +${COIN_RECORD} 🪙</p>` : ''}` : `
       <h2>${ratio === 1 ? 'מושלם! ' : ''}סיימנו ${MODE_NAMES[s.mode]}!</h2>
       <p><b>${s.firstOk}</b> מתוך <b>${s.total}</b> נכונים כבר בפעם הראשונה</p>`}
     <p>🪙 +${s.coins} מטבעות${s.finishBonus ? ` (כולל ${s.finishBonus} בונוס סיום)` : ''}</p>
     ${s.mastered ? `<p>⭐ כבשת ${s.mastered} ${s.mastered === 1 ? 'תרגיל חדש' : 'תרגילים חדשים'}!</p>` : ''}
     ${s.tables && s.tables.length ? `<p>🪐 השלמת את לוח ה-${s.tables.join(', ה-')}! +${COIN_TABLE * s.tables.length} 🪙</p>` : ''}
+    ${fuelLine(s)}
     <p>🔥 ${streakNow(p)} ימים ברצף${s.streakBonus ? ` · <b>בונוס רצף +${s.streakBonus} 🪙</b>` : ''}</p>
     ${nextStreakHint(p)}
     ${s.wrong.length ? `<h3>תרגילים לחזור עליהם</h3><div class="chips" dir="ltr">${s.wrong.map(k => `<span class="chip">${factText(k)}</span>`).join('')}</div>` : ''}
@@ -653,6 +797,20 @@ function racePool(p) {
   const sc = scope(p), seen = sc.filter(k => p.stats[k]);
   return seen.length >= 10 ? seen : sc;
 }
+const TIER = n => [6, 7, 8].includes(n) ? 3 : [3, 4, 9].includes(n) ? 2 : 1;
+const FIN_BY_TIER = [0, 10, 15, 20];
+function raceTypes(p) {
+  const list = [{ id: 'mix', name: 'מעורב', icon: '🎲', coin: 1, fin: 10 }];
+  if (p.tables.some(n => [6, 7, 8].includes(n))) list.push({ id: 'hard', name: 'הקשים: 6, 7, 8', icon: '🔥', coin: 3, fin: 20 });
+  p.tables.filter(n => n > 1).forEach(n => list.push({ id: 't' + n, name: '×' + n, icon: TIER(n) === 3 ? '🔥' : TIER(n) === 2 ? '💪' : '🙂', n, coin: TIER(n), fin: FIN_BY_TIER[TIER(n)] }));
+  return list;
+}
+function racePoolOf(p, t) {
+  if (t.id === 'mix') return racePool(p);
+  if (t.id === 'hard') return scope(p).filter(k => { const [a, b] = unkey(k); return a >= 3 && ([6, 7, 8].includes(a) || [6, 7, 8].includes(b)); });
+  return tableFacts(t.n);
+}
+const bestOf = (p, id) => id === 'mix' ? p.best : (p.bests[id] || 0);
 function raceQ(s) {
   let k; do { k = pick(s.pool); } while (s.pool.length > 1 && k === s.lastK);
   s.lastK = k;
@@ -664,9 +822,10 @@ V.raceIntro = () => {
   <div class="qcard">
     <div class="bigemoji">⏱️</div>
     <h2 style="margin-top:0">מירוץ 60 שניות</h2>
-    <p>כמה תרגילים נכונים תספיק בדקה אחת?</p>
-    <p>השיא שלי: <b>${p.best}</b> · כל תשובה נכונה +${COIN_RACE} 🪙 · שיא חדש +${COIN_RECORD} 🪙</p>
-    <button class="btn primary wide" data-act="raceGo">🚀 יאללה!</button>
+    <p>כמה תרגילים נכונים תספיק בדקה? בוחרים מסלול – ככל שהלוח קשה יותר, מקבלים יותר מטבעות.</p>
+    <div class="races">${raceTypes(p).map(t => `<button class="race-opt tier${t.id === 'hard' ? 3 : t.id === 'mix' ? 0 : TIER(t.n)}" data-act="raceGo" data-t="${t.id}">
+      <b>${t.icon} ${t.name}</b><small>${t.coin} 🪙 לתשובה · שיא ${bestOf(p, t.id)}</small></button>`).join('')}</div>
+    <p class="mini">שיא חדש במסלול +${COIN_RECORD} 🪙 · בונוס סיום: 10 במעורב ובלוחות הקלים, 15 ב-3, 4 ו-9, ו-20 ב-6, 7, 8</p>
   </div>`;
 };
 V.race = () => {
@@ -675,10 +834,10 @@ V.race = () => {
   return `
   <div class="topbar">
     <button class="icon" data-act="quit" aria-label="יציאה">✕</button>
-    <span class="who">⏱️ מירוץ</span>
+    <span class="who">⏱️ מירוץ · ${s.type.icon} ${s.type.name}</span>
     <span class="coins">✅ ${s.score}</span>
   </div>
-  <div class="racehead"><span id="raceSec">${Math.ceil(left / 1000)} שניות</span><span class="mini">שיא: ${p.best}</span></div>
+  <div class="racehead"><span id="raceSec">${Math.ceil(left / 1000)} שניות</span><span class="mini">שיא: ${bestOf(p, s.type.id)} · ${s.type.coin} 🪙 לתשובה</span></div>
   <div class="racebar"><i id="raceBar" style="width:${left / RACE_MS * 100}%"></i></div>
   <div class="qcard ${s.flash ? 'flash-' + s.flash : ''}">
     <div class="expr" dir="ltr">${q.parts.map(x => x === '?' ? `<span class="blank">${esc(q.typed) || '?'}</span>` : `<span>${x}</span>`).join('')}</div>
@@ -706,7 +865,7 @@ function raceAnswer() {
   if (!q.typed) return;
   const ok = +q.typed === q.ans;
   record(p, q.k, ok, now() - s.t0);
-  if (ok) { s.score++; s.coins += COIN_RACE; addCoins(p, COIN_RACE); s.flash = 'ok'; s.lastWrong = ''; tone([880], 0.06); }
+  if (ok) { s.score++; s.coins += s.type.coin; addCoins(p, s.type.coin); s.flash = 'ok'; s.lastWrong = ''; tone([880], 0.06); }
   else { s.flash = 'no'; s.lastWrong = `${q.x} × ${q.y} = ${q.ans}`; if (!s.wrong.includes(q.k)) s.wrong.push(q.k); soundBad(); }
   s.attempts++;
   s.q = raceQ(s);
@@ -715,13 +874,14 @@ function raceAnswer() {
 function finishRace() {
   const s = view.s, p = cur();
   if (s.score < 3) { s.tooShort = true; s.finishBonus = 0; s.streakBonus = 0; s.tables = []; save(); return go('summary', { pid: view.pid, s }); }
-  s.record = s.score > p.best && p.best > 0;
-  if (s.score > p.best) p.best = s.score;
+  const id = s.type.id, prev = bestOf(p, id);
+  s.record = s.score > prev && prev > 0;
+  if (s.score > prev) { if (id === 'mix') p.best = s.score; else p.bests[id] = s.score; }
   if (s.record) { addCoins(p, COIN_RECORD); s.coins += COIN_RECORD; }
-  s.finishBonus = COIN_FINISH; addCoins(p, COIN_FINISH); s.coins += COIN_FINISH;
+  s.finishBonus = s.type.fin; addCoins(p, s.finishBonus); s.coins += s.finishBonus;
   s.streakBonus = bumpStreak(p); s.coins += s.streakBonus;
   s.tables = []; checkTables(p, s);
-  logSession(p, 'race', s.attempts, s.score);
+  logSession(p, 'race', s.attempts, s.score); p.log[p.log.length - 1].rt = s.type.id;
   save(); sfxFanfare();
   go('summary', { pid: view.pid, s });
 }
@@ -894,6 +1054,8 @@ V.parent = () => {
   ${user ? '<button class="btn primary wide" data-act="pairNew">📱 חיבור מכשיר חדש</button>' : '<button class="btn primary wide" data-act="account">☁️ חיבור המכשיר הזה למשפחה</button>'}
   <div class="lists">${data.profiles.map(kidCard).join('')}</div>
   <button class="btn primary wide" data-act="addProfile">➕ הוספת ילד</button>
+  ${goalEditor()}
+  ${installCard()}
   ${voiceSettings()}
   <div class="row"><button class="btn ghost" data-act="changePin">🔑 שינוי קוד הורה</button></div>`;
 };
@@ -913,6 +1075,7 @@ V.profileEdit = () => {
   <div class="row" style="margin-top:8px"><button class="btn ghost" data-act="tablesAll">הכול</button><button class="btn ghost" data-act="tablesEasy">2, 5, 10</button></div>
   <label class="check"><input type="checkbox" id="dGroups" ${d.groups ? 'checked' : ''}> 🛸 קבוצות בחלל (לסופרים חייזרים בחלליות)</label>
   <label class="check"><input type="checkbox" id="dReadHe" ${d.readHe ? 'checked' : ''}> 🔈 להקריא את התרגילים בעברית</label>
+ <label class="check"><input type="checkbox" id="dChoice" ${d.choiceOne ? 'checked' : ''}> 🎯 בבחירה מבין 4 – מטבע אחד לתשובה (כי אפשר לנחש)</label>
   <label class="check"><input type="checkbox" id="dCh" ${d.chOn ? 'checked' : ''}> 🔥 מצב אתגר – יורדים ${CH_PENALTY} 🪙 על יום בלי תרגול (עם יום אילוצים אחד בשבוע)</label>
   <label class="lbl">כמה תרגילים בסשן</label>
   <select class="inp" id="dSize">${[8, 12, 16, 20, 25].map(n => `<option value="${n}" ${d.size === n ? 'selected' : ''}>${n}</option>`).join('')}</select>
@@ -922,6 +1085,24 @@ V.profileEdit = () => {
   <button class="btn primary wide" data-act="saveProfile">💾 שמירה</button>
   ${d.id && data.profiles.length > 1 ? `<button class="btn ghost danger wide" data-act="delProfile">${view.confirmDel ? 'בטוח? כל ההתקדמות תימחק. ללחוץ שוב' : '🗑️ מחיקת הפרופיל'}</button>` : ''}`;
 };
+
+/* ---------- 📲 התקנה כאפליקציה + עבודה בלי אינטרנט ---------- */
+let deferredInstall = null;
+const isStandalone = () => (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredInstall = e; if (view.name === 'parent' && parentUnlocked) render(); });
+window.addEventListener('appinstalled', () => { deferredInstall = null; toast('📲 האפליקציה הותקנה!'); });
+if ('serviceWorker' in navigator) window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => {}); });
+function installCard() {
+  if (isStandalone()) return '<div class="notice good" style="margin-top:14px">📲 האפליקציה מותקנת במכשיר הזה ועובדת גם בלי אינטרנט</div>';
+  return `<div class="card kid" style="margin-top:14px">
+    <b>📲 התקנה כאפליקציה במכשיר הזה</b>
+    <span class="mini">אחרי ההתקנה יש סמל במסך הבית, והיא נפתחת מהר וגם בלי אינטרנט. כשהאינטרנט חוזר, הכול מסתנכרן.</span>
+    ${deferredInstall ? '<button class="btn primary" data-act="install">📲 התקנה</button>'
+      : isIOS ? '<p class="hint">באייפון ובאייפד (בספארי): לוחצים על כפתור השיתוף ⬆️ ← "הוספה למסך הבית" ← "הוסף".</p>'
+      : '<p class="hint">בכרום: תפריט ⋮ ← "התקנת האפליקציה" או "הוספה למסך הבית".</p>'}
+  </div>`;
+}
 
 /* ---------- פעולות ---------- */
 const BACK = { settle: 'profiles', avatarPick: 'home', home: 'profiles', stickers: 'home', board: 'home', summary: 'home', raceIntro: 'home', profileEdit: 'parent' };
@@ -964,12 +1145,18 @@ const A = {
   choose(el) { const s = view.s; if (s.answered) return; s.q.chosen = +el.dataset.i; answer(s.q.options[s.q.chosen] === s.q.ans); },
   next() { nextQ(); },
   sayQ() { sayQ(view.s.q); },
-  quit() { if (canSpeak) speechSynthesis.cancel(); clearInterval(raceTimer); save(); go('home', { pid: view.pid }); },
+  quit() {
+    if (canSpeak) speechSynthesis.cancel(); clearInterval(raceTimer); clearTimeout(autoNext);
+    const s = view.s;
+    if (view.name === 'session' && s && s.mode === 'place' && s.idx + (s.answered ? 1 : 0) >= 10) { if (s.answered) s.idx++; return finish(true); }   // נספר כתרגול
+    save(); go('home', { pid: view.pid });
+  },
+  startPlace() { startPlace(); },
   raceIntro() { go('raceIntro', { pid: view.pid }); },
-  raceGo() {
-    const p = cur(), pool = racePool(p);
+  raceGo(el) {
+    const p = cur(), type = raceTypes(p).find(t => t.id === ((el && el.dataset.t) || 'mix')) || raceTypes(p)[0], pool = racePoolOf(p, type);
     if (!pool.length) return toast('אין תרגילים פתוחים');
-    const s = { mode: 'race', pool, score: 0, attempts: 0, coins: 0, wrong: [], end: Date.now() + RACE_MS };
+    const s = { mode: 'race', type, pool, score: 0, attempts: 0, coins: 0, wrong: [], end: Date.now() + RACE_MS };
     s.q = raceQ(s);
     ac();
     go('race', { pid: view.pid, s });
@@ -1013,18 +1200,35 @@ const A = {
     if (!/^\d{4}$/.test(a)) return toast('הקוד הוא 4 ספרות');
     if (!data.family.pin || view.changing) {
       if (a !== b) return toast('שני הקודים לא זהים');
-      data.family.pin = a; data.family.updatedAt = Date.now(); data.familyDirty = true; save(); parentUnlocked = true; view.changing = false; toast('הקוד נשמר 🔑'); return render();
+      data.family.pin = a; data.family.pinAt = Date.now(); data.familyDirty = true; save(); parentUnlocked = true; view.changing = false; toast('הקוד נשמר 🔑'); return render();
     }
     if (a !== data.family.pin) { toast('קוד לא נכון'); const el = document.getElementById('pin'); if (el) { el.value = ''; el.focus(); } return; }
     parentUnlocked = true; render();
   },
   changePin() { view.changing = true; render(); },
+  saveGoal() {
+    const g = { ...(data.family.goal || { start: dayStr() }) };
+    g.prize = ((document.getElementById('gPrize') || {}).value || '').trim() || 'פרס משפחתי 🎁';
+    g.target = Math.max(10, +((document.getElementById('gTarget') || {}).value) || 600);
+    g.days = +((document.getElementById('gDays') || {}).value) || 14;
+    data.family.goal = g; data.family.goalAt = Date.now(); data.familyDirty = true; save(); toast('נשמר 🚀'); render();
+  },
+  newGoal() {
+    if (!view.confirmGoal) { view.confirmGoal = true; toast('ללחוץ שוב כדי להתחיל סבב חדש מאפס'); return; }
+    view.confirmGoal = false;
+    const old = data.family.goal || {};
+    data.family.goal = { start: dayStr(), days: +((document.getElementById('gDays') || {}).value) || old.days || 14, target: Math.max(10, +((document.getElementById('gTarget') || {}).value) || old.target || 600), prize: ((document.getElementById('gPrize') || {}).value || '').trim() || old.prize || 'פרס משפחתי 🎁' };
+    data.family.goalAt = Date.now(); data.familyDirty = true; save(); toast('🚀 סבב חדש התחיל!'); render();
+  },
+  async install() {
+    if (deferredInstall) { deferredInstall.prompt(); try { await deferredInstall.userChoice; } catch (e) { /* ignore */ } deferredInstall = null; render(); }
+  },
   voiceTest() { speakHe('שבע כפול שמונה שווה חמישים ושש. כל הכבוד!'); },
   editProfile(el) {
     const p = data.profiles.find(x => x.id === el.dataset.id);
-    go('profileEdit', { draft: { id: p.id, name: p.name, avatar: p.avatar, tables: [...p.tables], groups: p.groups, readHe: p.readHe, chOn: !!p.challenge.on, size: p.size, fastSec: p.fastSec } });
+    go('profileEdit', { draft: { id: p.id, name: p.name, avatar: p.avatar, tables: [...p.tables], groups: p.groups, readHe: p.readHe, chOn: !!p.challenge.on, size: p.size, fastSec: p.fastSec, choiceOne: p.choiceOne } });
   },
-  addProfile() { go('profileEdit', { draft: { id: null, name: '', avatar: pick(AVATARS), tables: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], groups: false, readHe: false, chOn: false, size: 20, fastSec: 4 } }); },
+  addProfile() { go('profileEdit', { draft: { id: null, name: '', avatar: pick(AVATARS), tables: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], groups: false, readHe: false, chOn: false, size: 20, fastSec: 4, choiceOne: true } }); },
   pickAvatar(el) { view.draft.avatar = el.dataset.a; render(); },
   toggleTable(el) {
     const n = +el.dataset.n, t = view.draft.tables;
@@ -1040,7 +1244,7 @@ const A = {
     let p = d.id && data.profiles.find(x => x.id === d.id);
     if (!p) { p = mkProfile(name, d.avatar); data.profiles.push(p); }
     if (p.avatar !== d.avatar) p.avAt = Date.now();
-    Object.assign(p, { name, avatar: d.avatar, tables: d.tables.slice().sort((a, b) => a - b), groups: d.groups, readHe: d.readHe, size: d.size, fastSec: d.fastSec, setAt: Date.now() });
+    Object.assign(p, { name, avatar: d.avatar, tables: d.tables.slice().sort((a, b) => a - b), groups: d.groups, readHe: d.readHe, size: d.size, fastSec: d.fastSec, choiceOne: d.choiceOne, setAt: Date.now() });
     if (d.chOn && !p.challenge.on) { p.challenge.on = true; p.challenge.settled = yesterdayStr(); }   // מתחיל מהיום, בלי קנסות על העבר
     if (!d.chOn) p.challenge.on = false;
     save(); toast('נשמר 💾'); go('parent');
@@ -1073,6 +1277,7 @@ document.addEventListener('change', e => {
   if (el.id === 'dGroups') d.groups = el.checked;
   if (el.id === 'dReadHe') d.readHe = el.checked;
   if (el.id === 'dCh') d.chOn = el.checked;
+  if (el.id === 'dChoice') d.choiceOne = el.checked;
   if (el.id === 'dSize') d.size = +el.value;
   if (el.id === 'dFast') d.fastSec = +el.value;
 });
@@ -1093,6 +1298,7 @@ document.addEventListener('keydown', e => {
 const SB_URL = 'https://txtdyynheirdztimqbkp.supabase.co';
 const SB_KEY = 'sb_publishable_S8rmDWP2F_gclj8kYXvytQ_fszNAHOt'; // מפתח ציבורי – ההגנה היא ב-RLS
 const APP_URL = location.origin + location.pathname;
+let otherFresh = false;
 let sb = null, user = null, syncState = 'off', pendingPull = false, pulling = false, pushing = false, pushTimer = null, pullTimer = null;
 try {
   if (window.supabase && window.supabase.createClient) {
@@ -1114,7 +1320,9 @@ const isPristine = p => !p.coins && !p.stickers.length && !Object.keys(p.stats).
 function mergeKid(a, b) {
   const A = fixProfile(clone(a)), B = fixProfile(clone(b)), m = clone(B);
   const set = (A.setAt || 0) > (B.setAt || 0) ? A : B;
-  ['name', 'tables', 'groups', 'readHe', 'size', 'fastSec'].forEach(f => { m[f] = set[f]; });
+  ['name', 'tables', 'groups', 'readHe', 'size', 'fastSec', 'choiceOne'].forEach(f => { m[f] = set[f]; });
+  m.placed = A.placed || B.placed;
+  m.bests = { ...B.bests }; Object.entries(A.bests).forEach(([k, v]) => { m.bests[k] = Math.max(v, m.bests[k] || 0); });
   m.setAt = Math.max(A.setAt || 0, B.setAt || 0);
   const avs = (A.avAt || 0) > (B.avAt || 0) ? A : B;
   m.avatar = avs.avatar; m.avAt = Math.max(A.avAt || 0, B.avAt || 0);
@@ -1146,9 +1354,21 @@ function mergeKid(a, b) {
   return m;
 }
 const localIdx = id => data.profiles.findIndex(p => p.id === id);
+// הגדרות המשפחה: כל שדה מתעדכן לפי מי ששינה אותו אחרון
+function famFromRow(f) {
+  const st = f.settings || {};
+  return { pin: st.pin || null, pinAt: st.pinAt != null ? st.pinAt : (Date.parse(f.updated_at) || 0), goal: st.goal || null, goalAt: st.goalAt || 0 };
+}
+function mergeFam(a, b) {
+  const m = { ...b };
+  if ((a.pinAt || 0) > (b.pinAt || 0)) { m.pin = a.pin; m.pinAt = a.pinAt; }
+  if (a.goal && (!b.goal || (a.goalAt || 0) > (b.goalAt || 0))) { m.goal = a.goal; m.goalAt = a.goalAt; }
+  return m;
+}
 
 // לא מציירים מחדש מסך שמקלידים בו או שבאמצע תרגול
-const canRender = () => !BUSY.includes(view.name) && !(view.name === 'parent' && (!parentUnlocked || view.changing)) && !(view.name === 'account' && !user);
+const canRender = () => !BUSY.includes(view.name) && !(view.name === 'parent' && (!parentUnlocked || view.changing)) && !(view.name === 'account' && !user)
+  && !(document.activeElement && document.activeElement.closest && document.activeElement.closest('.goaledit'));
 function schedulePull(ms = 700) { clearTimeout(pullTimer); pullTimer = setTimeout(() => pull(), ms); }
 async function pull(manual = false) {
   if (!sb || !user) return;
@@ -1161,6 +1381,15 @@ async function pull(manual = false) {
       sb.from('kefel_family').select('settings,updated_at').maybeSingle()
     ]);
     if (e1 || e2) throw (e1 || e2);
+    try {
+      const { data: kids, error: e3 } = await sb.from('kids').select('name:data->>name,log:data->log,challenge:data->challenge').eq('deleted', false);
+      if (!e3 && kids) {
+        data.other = {};
+        kids.forEach(k => { if (k.name) data.other[k.name] = { log: (k.log || []).map(x => ({ t: x.t })).slice(-120), challenge: { hist: ((k.challenge || {}).hist || []).slice(-60) } }; });
+        otherCache.map = null;
+      }
+    } catch (e) { /* האפליקציה השנייה לא חובה */ }
+    otherFresh = true;
     if (BUSY.includes(view.name)) { pendingPull = true; setSync('ok'); return; }
     mergeRemote(rows || [], fam);
     setSync('ok');
@@ -1213,10 +1442,10 @@ function mergeRemote(rows, fam) {
   const ord = p => order.has(p.id) ? order.get(p.id) : 1000 + pos.get(p.id);
   data.profiles.sort((x, y) => ord(x) - ord(y));
   if (fam) {
-    const ft = Date.parse(fam.updated_at) || 0;
-    if (ft > (data.family.updatedAt || 0)) { data.family = { pin: (fam.settings || {}).pin || null, updatedAt: ft }; data.familyDirty = false; }
-    else if ((data.family.updatedAt || 0) > ft) data.familyDirty = true;
-  } else if (data.family.pin) data.familyDirty = true;
+    const rf = famFromRow(fam), merged = mergeFam(data.family, rf);
+    data.familyDirty = stable(merged) !== stable(rf);
+    data.family = merged;
+  } else data.familyDirty = true;
   resnap(); persist();
 }
 
@@ -1267,7 +1496,10 @@ async function push() {
       data.deleted = data.deleted.filter(id => !del.includes(id));
     }
     if (data.familyDirty) {
-      const { error } = await sb.from('kefel_family').upsert({ user_id: user.id, settings: { pin: data.family.pin }, updated_at: new Date(data.family.updatedAt || Date.now()).toISOString() });
+      const { data: f } = await sb.from('kefel_family').select('settings,updated_at').maybeSingle();
+      if (f) data.family = mergeFam(data.family, famFromRow(f));
+      const fs = data.family;
+      const { error } = await sb.from('kefel_family').upsert({ user_id: user.id, settings: { pin: fs.pin, pinAt: fs.pinAt, goal: fs.goal, goalAt: fs.goalAt }, updated_at: new Date().toISOString() });
       if (error) throw error;
       data.familyDirty = false;
     }
