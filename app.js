@@ -230,7 +230,10 @@ data.family = data.family || { pin: null };
 data.family.updatedAt = data.family.updatedAt || (data.family.pin ? 1 : 0);
 data.dirty = data.dirty || [];        // ילדים שהשתנו ועוד לא עלו לענן
 data.deleted = data.deleted || [];    // ילדים שנמחקו וצריך לעדכן בענן
-const snapOf = p => JSON.stringify(p);
+// השוואה שלא תלויה בסדר המפתחות (מסד הנתונים מסדר מחדש את המפתחות)
+const stable = o => Array.isArray(o) ? '[' + o.map(stable).join(',') + ']'
+  : (o && typeof o === 'object') ? '{' + Object.keys(o).sort().map(k => JSON.stringify(k) + ':' + stable(o[k])).join(',') + '}' : JSON.stringify(o);
+const snapOf = p => stable(p);
 const snap = {};
 data.profiles.forEach(p => { snap[p.id] = snapOf(p); });
 function markDirty(id) { if (!data.dirty.includes(id)) data.dirty.push(id); }
@@ -1231,7 +1234,9 @@ async function pushOne(id) {
     }
     const merged = row ? mergeKid(p, { ...row.data, id }) : clone(p);
     const sort = Math.max(0, localIdx(id));
-    if (!row) {
+    if (row && snapOf(merged) === snapOf(fixProfile({ ...row.data, id }))) {
+      // הענן כבר מעודכן – אין מה לכתוב
+    } else if (!row) {
       const { error: e } = await sb.from('kefel_kids').insert({ id, data: merged, sort, rev: 1 });
       if (e) { if (e.code === '23505') continue; throw e; }   // מכשיר אחר יצר את השורה באותו רגע
     } else {
