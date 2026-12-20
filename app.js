@@ -233,7 +233,7 @@ data.family = data.family || { pin: null };
 if (data.family.pinAt == null) data.family.pinAt = data.family.updatedAt || (data.family.pin ? 1 : 0);
 delete data.family.updatedAt;
 // 🚀 החללית המשפחתית: יעד ברירת מחדל לשבועיים (goalAt=1 כדי שיעד שנקבע במכשיר אחר תמיד יגבר)
-if (!data.family.goal) { data.family.goal = { start: dayStr(), days: 14, target: 600, prize: 'פרס משפחתי 🎁' }; data.family.goalAt = 1; }
+if (!data.family.goal) { data.family.goal = { start: dayStr(), days: 14, target: 3000, prize: 'פרס משפחתי 🎁' }; data.family.goalAt = 1; }
 data.other = data.other || {};        // ההתקדמות של אותם ילדים באפליקציית המילים (למצב אתגר משותף)
 data.dirty = data.dirty || [];        // ילדים שהשתנו ועוד לא עלו לענן
 data.deleted = data.deleted || [];    // ילדים שנמחקו וצריך לעדכן בענן
@@ -392,11 +392,19 @@ const V = {}, AFTER = {};
 
 /* ---------- 🚀 החללית המשפחתית: כל תשובה נכונה של כל ילד = ליטר דלק ---------- */
 const goalEnd = g => addDays(g.start, g.days);
+// התרגול באפליקציית המילים נספר גם הוא לחללית (מאותו מכשיר ומהענן, בלי כפילויות)
+function wordsLogs(name) {
+  const seen = new Map();
+  try { const o = JSON.parse(localStorage.getItem(OTHER_KEY)); ((o && o.profiles) || []).filter(q => q.name === name).forEach(q => (q.log || []).forEach(x => x && x.t && seen.set(x.t, x))); } catch (e) { /* ignore */ }
+  (((data.other || {})[name] || {}).log || []).forEach(x => { if (x && x.t && !seen.has(x.t)) seen.set(x.t, x); });
+  return [...seen.values()];
+}
 function fuel(g) {
-  const s0 = parseDay(g.start).getTime(), e0 = parseDay(goalEnd(g)).getTime(), per = {};
+  const s0 = parseDay(g.start).getTime(), e0 = parseDay(goalEnd(g)).getTime(), per = {}, split = {};
+  const sumIn = logs => logs.filter(x => x.t >= s0 && x.t < e0).reduce((a, x) => a + (x.first || 0), 0);
   let total = 0;
-  data.profiles.forEach(p => { const v = p.log.filter(x => x.t >= s0 && x.t < e0).reduce((a, x) => a + (x.first || 0), 0); per[p.id] = v; total += v; });
-  return { total, per };
+  data.profiles.forEach(p => { const k = sumIn(p.log), w = sumIn(wordsLogs(p.name)); per[p.id] = k + w; split[p.id] = { k, w }; total += k + w; });
+  return { total, per, split };
 }
 function goalState() {
   const g = data.family.goal; if (!g) return null;
@@ -411,7 +419,7 @@ function goalCard() {
     <div class="goalhead"><b>🚀 החללית המשפחתית</b><span class="mini">${done ? '' : over ? 'הזמן נגמר' : daysLeft === 1 ? 'יום אחרון!' : `עוד ${daysLeft} ימים`}</span></div>
     <div class="fuelbar"><i style="width:${pct}%"></i><span class="rk" style="right:calc(${pct}% - 14px)">🚀</span></div>
     <b>⛽ ${f.total} / ${g.target} ליטר דלק</b>
-    <span class="mini">${done ? `🎉 החללית מלאה! הפרס: <b>${esc(g.prize)}</b>` : over ? `הגעתם ל-${f.total}. ההורים יכולים להתחיל סבב חדש` : `כל תשובה נכונה של כל אחד מכם = ליטר דלק. כשהחללית מתמלאת: <b>${esc(g.prize)}</b>`}</span>
+    <span class="mini">${done ? `🎉 החללית מלאה! הפרס: <b>${esc(g.prize)}</b>` : over ? `הגעתם ל-${f.total}. ההורים יכולים להתחיל סבב חדש` : `כל תשובה נכונה של כל אחד מכם – בלוח הכפל וגם במילים – היא ליטר דלק. כשהחללית מתמלאת: <b>${esc(g.prize)}</b>`}</span>
   </div>`;
 }
 function goalMini() {
@@ -429,14 +437,14 @@ function goalEditor() {
   return `<div class="card kid goaledit" style="margin-top:14px">
     <b>🚀 החללית המשפחתית</b>
     ${st ? `<span class="mini">סבב מ-${parseDay(g.start).getDate()}.${parseDay(g.start).getMonth() + 1} ל-${g.days} ימים · ⛽ ${st.f.total}/${g.target}${st.done ? ' · 🎉 הושלם!' : st.over ? ' · הזמן נגמר' : ` · עוד ${st.daysLeft} ימים`}</span>
-      <div class="chips">${data.profiles.map(p => `<span class="chip">${av(p.avatar)} ${esc(p.name)} ${st.f.per[p.id] || 0}</span>`).join('')}</div>` : ''}
+      <div class="chips">${data.profiles.map(p => `<span class="chip">${av(p.avatar)} ${esc(p.name)} ${st.f.per[p.id] || 0} <small class="mini">(✖️ ${st.f.split[p.id].k} · 🔤 ${st.f.split[p.id].w})</small></span>`).join('')}</div>` : ''}
     <label class="lbl">מה הפרס?</label>
     <input class="inp" id="gPrize" value="${esc(g.prize)}" placeholder="למשל: יציאה לפיצה עם כל המשפחה">
     <div class="vrow" style="margin-top:8px">
       <label class="mini" style="flex:1">כמה ליטר<br><input class="inp" id="gTarget" type="number" inputmode="numeric" min="50" step="50" value="${g.target}"></label>
       <label class="mini" style="flex:1">כמה ימים<br><select class="inp" id="gDays">${[7, 14, 21, 30, 45, 60].map(n => `<option value="${n}" ${g.days === n ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
     </div>
-    <p class="hint">הערכה: אם כל ילד עושה סשן אחד ביום, זה בערך 45 ליטר ביום למשפחה – כ-630 בשבועיים.</p>
+    <p class="hint">הדלק נספר משתי האפליקציות: כל תשובה נכונה בלוח הכפל ובמילים = ליטר. בשבוע של 13–19.12 הקצב במילים לבד היה כ-135 ליטר ביום.</p>
     <div class="row"><button class="btn primary" data-act="saveGoal">💾 שמירה</button><button class="btn ghost" data-act="newGoal">🔄 סבב חדש מהיום</button></div>
   </div>`;
 }
@@ -1385,7 +1393,7 @@ async function pull(manual = false) {
       const { data: kids, error: e3 } = await sb.from('kids').select('name:data->>name,log:data->log,challenge:data->challenge').eq('deleted', false);
       if (!e3 && kids) {
         data.other = {};
-        kids.forEach(k => { if (k.name) data.other[k.name] = { log: (k.log || []).map(x => ({ t: x.t })).slice(-120), challenge: { hist: ((k.challenge || {}).hist || []).slice(-60) } }; });
+        kids.forEach(k => { if (k.name) data.other[k.name] = { log: (k.log || []).map(x => ({ t: x.t, first: x.first || 0 })).slice(-300), challenge: { hist: ((k.challenge || {}).hist || []).slice(-60) } }; });
         otherCache.map = null;
       }
     } catch (e) { /* האפליקציה השנייה לא חובה */ }
